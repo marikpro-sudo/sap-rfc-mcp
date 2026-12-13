@@ -107,7 +107,9 @@ class FakeConnection:
 
     def call(self, func, options=None, **p):
         FakeSAP.calls.append((func, p, options))
-        if FakeSAP.delay:
+        # тайм-аут эмулируется только на чтении: описание полей (DDIF_FIELDINFO_GET) сервер
+        # запрашивает до RFC_READ_TABLE, чтобы проверить запрос, и в SAP оно быстрое
+        if FakeSAP.delay and func == "RFC_READ_TABLE":
             time.sleep(FakeSAP.delay)
             raise RuntimeError("RFC_CANCELED: call cancelled by timeout")
         if func == "DDIF_FIELDINFO_GET":
@@ -316,6 +318,66 @@ class InlineTests(Base):
             srv.LIMITS["sandbox"]["timeout"] = 300
         self.assertIn("тайм-аут", res)
         self.assertEqual(last_log()["error"], "timeout")
+
+
+class QueryCheckTests(Base):
+    """Запросы, на которых RFC_READ_TABLE падает дампом, отклоняются до вызова SAP."""
+
+    def assertRejected(self, res, text, code):
+        self.assertIn(text, res)
+        self.assertIn("Запрос в SAP не отправлялся", res)
+        self.assertTrue(last_log()["error"].startswith(code), last_log()["error"])
+        self.assertNotIn("RFC_READ_TABLE", [c[0] for c in FakeSAP.calls])
+
+    def test_subquery(self):
+        res = srv.read_table_data("RBKP", "sandbox", 5, "LIFNR IN ( SELECT LIFNR FROM LFA1 )", "BELNR")
+        self.assertRejected(res, "Подзапрос", "subquery")
+
+    def test_subquery_word_inside_literal_allowed(self):
+        info = srv._field_info("sandbox", "RBKP")
+        srv._check_where_semantics("TXT = 'SELECT FROM'", info, "RBKP")
+
+    def test_column_comparison(self):
+        res = srv.read_table_data("RBKP", "sandbox", 5, "BEZNK > LIFNR", "BELNR")
+        self.assertRejected(res, "RBKP~LIFNR", "column comparison")
+
+    def test_column_comparison_with_prefix_allowed(self):
+        info = srv._field_info("sandbox", "RBKP")
+        srv._check_where_semantics("BEZNK > RBKP~LIFNR", info, "RBKP")
+
+    def test_unknown_where_field(self):
+        res = srv.read_table_data("RBKP", "sandbox", 5, "XBLNR = '1'", "BELNR")
+        self.assertRejected(res, "XBLNR", "unknown where fields: XBLNR")
+
+    def test_invalid_char(self):
+        res = srv.read_table_data("RBKP", "sandbox", 5, "BELNR != '1'", "BELNR")
+        self.assertRejected(res, "Недопустимый символ '!'", "invalid where char")
+        res = srv.read_table_data("RBKP", "sandbox", 5, "TXT = обычный", "BELNR")
+        self.assertRejected(res, "Недопустимый символ 'о'", "invalid where char")
+
+    def test_empty_in(self):
+        res = srv.read_table_data("RBKP", "sandbox", 5, "BLART IN ( )", "BELNR")
+        self.assertRejected(res, "Пустой список IN", "empty IN list")
+
+    def test_deep_fields(self):
+        FIELDS["XML"] = ("STRG", "g", 0, 0, "", "", "")
+        try:
+            res = srv.read_table_data("RBKP", "sandbox", 5, "GJAHR = '2026'", "BELNR")
+        finally:
+            del FIELDS["XML"]
+        self.assertIn("ASSIGN_CASTING_ILLEGAL_CAST", res)
+        self.assertEqual(last_log()["error"], "deep fields: XML")
+        self.assertNotIn("RFC_READ_TABLE", [c[0] for c in FakeSAP.calls])
+
+    def test_aggregate_checked_too(self):
+        res = srv.aggregate_table_data("RBKP", "sandbox", "LIFNR IN ( SELECT LIFNR FROM LFA1 )")
+        self.assertRejected(res, "Подзапрос", "subquery")
+
+    def test_valid_where_reads(self):
+        res = srv.read_table_data("RBKP", "sandbox", 5, "GJAHR = '2026' AND BLART = 'RE' AND BEZNK >= -5",
+                                  "BELNR")
+        self.assertIn("Данные из RBKP", res)
+        self.assertIn("RFC_READ_TABLE", [c[0] for c in FakeSAP.calls])
 
 
 class FileTests(Base):

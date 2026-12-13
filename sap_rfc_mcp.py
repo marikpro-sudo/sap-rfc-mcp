@@ -497,6 +497,170 @@ def _check_fields_exist(info: dict, names: list, table: str) -> None:
                         "unknown fields: " + ",".join(unknown))
 
 
+# --- Проверки, без которых RFC_READ_TABLE падает дампом в SAP (ST22, SAPLSDTX) ---
+# RFC_READ_TABLE приводит буфер к типу ВСЕЙ таблицы (ASSIGN ... CASTING TYPE (QUERY_TABLE)):
+# поле переменной длины (STRING, RAWSTRING, SSTRING) даёт ASSIGN_CASTING_ILLEGAL_CAST,
+# даже если оно не запрошено в fields (SRT_LP-SC_APPL, ENHINCINX-FULL_NAME).
+_DEEP_DATATYPES = {"STRG", "RSTR", "SSTR", "GEOM_EWKB"}
+_DEEP_INTTYPES = {"g", "y", "h", "r", "v"}
+
+
+def _deep_fields(info: dict) -> list:
+    return [n for n, f in info.items()
+            if f.get("DATATYPE") in _DEEP_DATATYPES or f.get("INTTYPE") in _DEEP_INTTYPES]
+
+
+def _check_readable(info: dict, table: str) -> None:
+    deep = _deep_fields(info)
+    if deep:
+        kinds = ", ".join(f"{n} ({info[n].get('DATATYPE')})" for n in deep)
+        raise ToolError(
+            f"🚫 Таблица {table} не читается через RFC_READ_TABLE: в ней есть поля переменной длины "
+            f"(STRING / RAWSTRING / SSTRING): {kinds}. RFC_READ_TABLE падает на ней дампом "
+            "ASSIGN_CASTING_ILLEGAL_CAST, даже если эти поля не запрошены в fields. "
+            "Запрос в SAP не отправлялся. Нужны данные — через runner (SELECT нужных полей) "
+            "или вручную в SE16N.",
+            "deep fields: " + ",".join(deep),
+        )
+
+
+# Динамический WHERE разбирается в SAP только во время SELECT: любая ошибка разбора —
+# дамп SAPSQL_PARSE_ERROR. Ниже — разбор условия до вызова: подзапросы, сравнение поля
+# с полем и несуществующие поля дампились на практике (reads.log, ноябрь–декабрь 2026).
+_WHERE_TOKEN_RE = re.compile(
+    r"(?P<ws>\s+)"
+    r"|(?P<lit>'(?:[^']|'')*')"
+    r"|(?P<op><>|<=|>=|=|<|>)"
+    r"|(?P<punct>[(),])"
+    r"|(?P<num>[+-]?\d+(?:\.\d+)?)(?![A-Za-z0-9_/~])"
+    r"|(?P<word>[A-Za-z_/][A-Za-z0-9_/~]*)"
+)
+_WHERE_COMPARE_WORDS = {"EQ", "NE", "LT", "GT", "LE", "GE"}
+_WHERE_KEYWORDS = {"AND", "OR", "NOT", "IN", "LIKE", "BETWEEN", "IS", "NULL", "ESCAPE"} | _WHERE_COMPARE_WORDS
+_WHERE_SUBQUERY_WORDS = {"SELECT", "EXISTS", "FROM", "WHERE", "ALL", "ANY", "SOME"}
+
+
+def _where_tokens(where: str) -> list:
+    """[(вид, текст)] без пробелов: lit, op, punct, num, word. Неизвестный символ — ToolError."""
+    tokens, pos = [], 0
+    while pos < len(where):
+        m = _WHERE_TOKEN_RE.match(where, pos)
+        if not m:
+            ch = where[pos]
+            raise ToolError(
+                f"⚠️ Недопустимый символ {ch!r} в where_clause вне кавычек (позиция {pos + 1}). "
+                "Запрос в SAP не отправлялся: SAP упал бы дампом SAPSQL_PARSE_ERROR. "
+                "Текст и кириллица — только внутри литералов в одинарных кавычках.",
+                f"invalid where char {ch!r}",
+            )
+        kind = m.lastgroup
+        if kind != "ws":
+            tokens.append((kind, m.group()))
+        pos = m.end()
+    return tokens
+
+
+def _check_where_semantics(where: str, info: dict, table: str) -> None:
+    """Подзапросы, сравнение поля с полем, неизвестные поля — до вызова RFC_READ_TABLE."""
+    # подзапрос ищем до разбора на токены: в нём бывает «*», на котором разбор остановился бы раньше
+    bare = re.sub(r"'(?:[^']|'')*'", "''", where)
+    sub = sorted({w.upper() for w in re.findall(r"[A-Za-z_]+", bare)} & _WHERE_SUBQUERY_WORDS)
+    if sub:
+        raise ToolError(
+            f"⚠️ Подзапрос в where_clause ({', '.join(sub)}) RFC_READ_TABLE не разбирает: в SAP был бы дамп "
+            "SAPSQL_PARSE_ERROR. Запрос в SAP не отправлялся. Сделай два запроса: сначала прочитай значения "
+            "из второй таблицы, затем подставь их списком: ПОЛЕ IN ( 'A', 'B' ).",
+            "subquery: " + ",".join(sub),
+        )
+    tokens = _where_tokens(where)
+
+    def field_name(text: str) -> str:
+        name = text.upper()
+        prefix, sep, rest = name.partition("~")
+        return rest if sep and prefix == table else name
+
+    unknown = list(dict.fromkeys(
+        field_name(t) for k, t in tokens
+        if k == "word" and t.upper() not in _WHERE_KEYWORDS and field_name(t) not in info))
+    if unknown:
+        raise ToolError(
+            f"⚠️ В where_clause поля, которых нет в таблице {table}: {', '.join(unknown)}. "
+            "Запрос в SAP не отправлялся: SAP упал бы дампом SAPSQL_PARSE_ERROR. "
+            "Проверь имена через get_table_structure (system='dev').",
+            "unknown where fields: " + ",".join(unknown),
+        )
+
+    def describe(i: int) -> str:
+        return tokens[i][1] if i < len(tokens) else "конец условия"
+
+    def expect_value(i: int, after: str, allow_column: bool = False) -> None:
+        """Справа от оператора — литерал в кавычках или число.
+
+        Поле справа Open SQL понимает только с префиксом таблицы (EKET~WEMNG): так работает,
+        а голое имя (MENGE > WEMNG) даёт дамп SAPSQL_PARSE_ERROR.
+        """
+        kind = tokens[i][0] if i < len(tokens) else None
+        if kind in ("lit", "num"):
+            return
+        if kind == "word" and tokens[i][1].upper() not in _WHERE_KEYWORDS:
+            name = tokens[i][1].upper()
+            if allow_column and name.startswith(table + "~"):
+                return  # поле уже проверено на существование выше
+            hint = (f"Для сравнения поля с полем укажи справа имя с префиксом таблицы: {table}~{name}."
+                    if allow_column and "~" not in name else
+                    "Здесь допустимы только литералы в кавычках или числа.")
+            raise ToolError(
+                f"⚠️ Поле справа от «{after}» ({tokens[i][1]}) RFC_READ_TABLE в таком виде не разбирает: "
+                f"в SAP был бы дамп SAPSQL_PARSE_ERROR. Запрос в SAP не отправлялся. {hint}",
+                f"column comparison: {after} {tokens[i][1]}",
+            )
+        raise ToolError(
+            f"⚠️ После «{after}» ожидается значение в одинарных кавычках или число, а стоит «{describe(i)}». "
+            "Запрос в SAP не отправлялся: SAP упал бы дампом SAPSQL_PARSE_ERROR.",
+            f"value expected after {after}",
+        )
+
+    between = False
+    i = 0
+    while i < len(tokens):
+        kind, text = tokens[i]
+        up = text.upper()
+        if kind == "op" or (kind == "word" and up in _WHERE_COMPARE_WORDS):
+            expect_value(i + 1, text, allow_column=True)
+        elif kind == "word" and up in ("LIKE", "ESCAPE"):
+            expect_value(i + 1, text)
+        elif kind == "word" and up == "BETWEEN":
+            expect_value(i + 1, text, allow_column=True)
+            between = True
+        elif kind == "word" and up == "AND" and between:
+            expect_value(i + 1, "BETWEEN … AND", allow_column=True)
+            between = False
+        elif kind == "word" and up == "IN":
+            if i + 1 >= len(tokens) or tokens[i + 1][1] != "(":
+                raise ToolError(
+                    "⚠️ После IN нужен список значений в скобках: ПОЛЕ IN ( 'A', 'B' ). "
+                    "Запрос в SAP не отправлялся.", "IN without list")
+            j = i + 2
+            if j < len(tokens) and tokens[j][1] == ")":
+                raise ToolError("⚠️ Пустой список IN ( ). Запрос в SAP не отправлялся.", "empty IN list")
+            while j < len(tokens) and tokens[j][1] != ")":
+                if tokens[j][1] != ",":
+                    expect_value(j, "IN (")
+                j += 1
+            i = j
+        i += 1
+
+
+def _check_query(system: str, table: str, where: str, names: list) -> dict:
+    """Описание полей + все проверки до вызова RFC_READ_TABLE. Возвращает описание полей."""
+    info = _field_info(system, table)
+    _check_fields_exist(info, names, table)
+    _check_readable(info, table)
+    if where.strip():
+        _check_where_semantics(where, info, table)
+    return info
+
+
 def _width_hint(system: str, table: str, fieldnames: list) -> str:
     """Подсказка при DATA_BUFFER_EXCEEDED: самые широкие поля."""
     try:
@@ -780,12 +944,14 @@ def read_table_data(table_name: str, system: str = "sandbox",
             log["max_rows"] = requested
             if requested > _inline_limit(system, names):
                 raise _limit_error(system, "inline", requested)
+            _check_query(system, table, where, names)
             return _read_inline(system, table, where, options, names, requested, log)
         requested = _to_int(lim["file"] if max_rows in (None, "") else max_rows, "max_rows")
         log["max_rows"] = requested
         if requested > lim["file"]:
             raise _limit_error(system, "file", requested)
-        return _read_to_file(system, table, where, names, requested, log)
+        info = _check_query(system, table, where, names)
+        return _read_to_file(system, table, where, names, requested, log, info)
     except ToolError as e:
         _log_read(sys_label, table, where, error=e.code, **log)
         return e.message
@@ -814,12 +980,10 @@ def _read_inline(system, table, where, options, names, requested, log) -> str:
     return text
 
 
-def _read_to_file(system, table, where, names, requested, log) -> str:
+def _read_to_file(system, table, where, names, requested, log, info) -> str:
     folder = _export_dir()
     _cleanup_exports(folder)
-    info = _field_info(system, table)
     columns = names or list(info)
-    _check_fields_exist(info, columns, table)
     # больше одной страницы — читаем по диапазонам ключа; поля ключа идут первыми
     keys, full_key = _range_keys(info) if requested > PAGE_ROWS else ([], False)
     read_names = list(dict.fromkeys(keys + columns))
@@ -906,9 +1070,8 @@ def aggregate_table_data(table_name: str, system: str = "sandbox", where_clause:
             raise ToolError(f"⚠️ В group_by не больше {MAX_GROUP_BY} полей.", "too many group_by")
         meas = _parse_measures(measures)
         _check_policy(system, table, where)
-        info = _field_info(system, table)
         meas_fields = [f for _, f in meas if f]
-        _check_fields_exist(info, groups + meas_fields, table)
+        info = _check_query(system, table, where, groups + meas_fields)
         numeric = {n for n in groups + meas_fields if info[n].get("DATATYPE") in NUMERIC_DDIC}
         for op, f in meas:
             if op == "sum" and f not in numeric:
@@ -1094,7 +1257,10 @@ _COMMON_TEXT = (
     "'dev' — бизнес-данных нет, читаются только таблицы репозитория ("
     + ", ".join(sorted(DEV_REPO_TABLES)) + "), where_clause обязателен. "
     "Таблицы USR*, PA####, BNKA, KNBK, LFBK, PASSWORD, T002* заблокированы везде. "
-    f"where_clause — ABAP Open SQL, литералы в одинарных кавычках, до {WHERE_MAX_LEN} символов. "
+    f"where_clause — ABAP Open SQL, литералы в одинарных кавычках, до {WHERE_MAX_LEN} символов; "
+    "без подзапросов (SELECT) и без сравнения поля с полем: справа от оператора — только литерал или число "
+    "(иначе SAP падает дампом, поэтому сервер такие условия отклоняет до вызова). "
+    "Таблицы с полями STRING/RAWSTRING через RFC_READ_TABLE не читаются. "
     "Поля проверяй заранее через get_table_structure (system='dev'). "
     "Каждый вызов пишется в журнал reads.log."
 )
