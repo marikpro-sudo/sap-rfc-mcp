@@ -98,6 +98,27 @@ if _prod:
     SYSTEMS["prod"] = _prod
 
 
+def _dev100_config():
+    """DEV, мандант настройки (100). None, если не настроен: сервер работает как раньше.
+
+    Обязательны только SAP_USER_DEV100 и SAP_PASSWORD_DEV100. Хост и номер системы
+    по умолчанию те же, что у DEV, мандант — 100.
+    """
+    config = {
+        "ashost": os.getenv("SAP_ASHOST_DEV100") or os.getenv("SAP_ASHOST_DEV"),
+        "sysnr": os.getenv("SAP_SYSNR_DEV100") or os.getenv("SAP_SYSNR_DEV"),
+        "client": os.getenv("SAP_CLIENT_DEV100") or "100",
+        "user": os.getenv("SAP_USER_DEV100"),
+        "passwd": os.getenv("SAP_PASSWORD_DEV100"),
+    }
+    return config if all(config.values()) else None
+
+
+_dev100 = _dev100_config()
+if _dev100:
+    SYSTEMS["dev100"] = _dev100
+
+
 # --- Настройки лимитов (все — из окружения, значения по умолчанию ниже) ---
 def _env_int(name: str, default: int) -> int:
     raw = os.getenv(name)
@@ -122,7 +143,30 @@ _DEV_REPO_DEFAULT = ("E070,E071,E07T,TADIR,TRDIR,D010INC,TFDIR,ENLFDIR,TSTC,"
 DEV_REPO_TABLES = frozenset(
     t.strip().upper() for t in (os.getenv("SAP_DEV_REPO_TABLES") or _DEV_REPO_DEFAULT).split(",") if t.strip()
 )
+
+# Таблицы настроек, которые можно читать из DEV-100 (мандант настройки). Список закрытый;
+# переопределяется через SAP_DEV100_TABLES (имена через запятую). Здесь только стандартные таблицы:
+# свои (Z*, таблицы условий C5xx-C9xx) добавляются в SAP_DEV100_TABLES вместе с нужными из этого списка.
+_DEV100_DEFAULT = (
+    "T030,T030S,T030H,T030HB,T095,T095B,"                    # OBYC/OB53, OBA1, OB09, AO90
+    "C001,"                                                  # VKOA
+    "T011,FAGL_011ZC,FAGL_011PC,FAGL_011QT,"                 # OB58
+    "SKA1,SKAT,SKB1,CSKA,CSKB,CSKU,"                         # счета и виды затрат
+    "TKA3A,TKB9F,TKB9G,"                                     # OKB9, KEI2
+    "GB901,GB921,GB922,GB931,SETHEADER,SETNODE,SETLEAF,"     # замещения, валидации, наборы
+    "T001,T001B,E071K"
+)
+DEV100_TABLES = frozenset(
+    t.strip().upper() for t in (os.getenv("SAP_DEV100_TABLES") or _DEV100_DEFAULT).split(",") if t.strip()
+)
 LIMITS = {
+    "dev100": {
+        "inline": _env_int("SAP_LIMIT_INLINE_DEV100", 200),
+        "inline_narrow": _env_int("SAP_LIMIT_INLINE_NARROW_DEV100", 1_000),
+        "file": _env_int("SAP_LIMIT_FILE_DEV100", 20_000),
+        "scan": _env_int("SAP_LIMIT_SCAN_DEV100", 200_000),
+        "timeout": _env_int("SAP_TIMEOUT_DEV100", 120),
+    },
     "dev": {
         "inline": _env_int("SAP_LIMIT_INLINE_DEV", 200),
         "inline_narrow": _env_int("SAP_LIMIT_INLINE_NARROW_DEV", 1_000),
@@ -356,6 +400,16 @@ def _check_data_system(system: str, table: str = "") -> str:
     system = str(system).strip().lower()
     if system == "dev" and table in DEV_REPO_TABLES:
         return system  # таблица репозитория: читается из DEV (where_clause обязателен)
+    if system == "dev100":
+        if system not in SYSTEMS:
+            raise ToolError("⚠️ DEV100 не настроен в .env этого сервера.", "dev100 not configured")
+        if table not in DEV100_TABLES:
+            raise ToolError(
+                "⚠️ Из 'dev100' (мандант настройки) доступны только таблицы настроек: "
+                + ", ".join(sorted(DEV100_TABLES)) + ".",
+                "table not allowed in dev100",
+            )
+        return system  # таблица настроек (where_clause обязателен)
     if system not in DATA_SYSTEMS:
         raise ToolError(
             "⚠️ Бизнес-данные читаются из системы 'sandbox' или 'prod'. "
@@ -376,9 +430,11 @@ def _check_policy(system: str, table: str, where: str) -> list:
             "Если доступ действительно нужен — требуется отдельное согласование.",
             "blocked",
         )
-    need_where = (system == "prod" and PROD_REQUIRE_WHERE) or (system == "dev" and DEV_REQUIRE_WHERE)
+    need_where = (system == "prod" and PROD_REQUIRE_WHERE) or (system == "dev" and DEV_REQUIRE_WHERE) \
+        or system == "dev100"
     if need_where and not where.strip():
-        example = "TRKORR = 'MHDK900001'" if system == "dev" else "GJAHR = '2026' AND BUKRS = '1000'"
+        example = {"dev": "TRKORR = 'MHDK900001'", "dev100": "KTOPL = '1'"}.get(
+            system, "GJAHR = '2026' AND BUKRS = '1000'")
         raise ToolError(
             f"⚠️ Для {system.upper()} обязателен where_clause: чтение без фильтра запрещено (во всех режимах). "
             f"Укажи условие WHERE, например: {example}.",
@@ -1256,6 +1312,9 @@ _COMMON_TEXT = (
     "system: 'sandbox' — основной источник; 'prod' — только чтение, where_clause обязателен; "
     "'dev' — бизнес-данных нет, читаются только таблицы репозитория ("
     + ", ".join(sorted(DEV_REPO_TABLES)) + "), where_clause обязателен. "
+    + ("'dev100' — DEV, мандант настройки 100, только чтение таблиц настроек ("
+       + ", ".join(sorted(DEV100_TABLES)) + "), where_clause обязателен, лимиты как у DEV. "
+       if "dev100" in SYSTEMS else "") +
     "Таблицы USR*, PA####, BNKA, KNBK, LFBK, PASSWORD, T002* заблокированы везде. "
     f"where_clause — ABAP Open SQL, литералы в одинарных кавычках, до {WHERE_MAX_LEN} символов; "
     "без подзапросов (SELECT) и без сравнения поля с полем: справа от оператора — только литерал или число "

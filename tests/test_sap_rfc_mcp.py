@@ -14,6 +14,7 @@ import time
 import types
 import unittest
 from decimal import Decimal
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="sap_rfc_test_")
@@ -23,6 +24,8 @@ for system in ("DEV", "SANDBOX", "PROD"):
     for key in ("ASHOST", "SYSNR", "CLIENT", "USER", "PASSWORD"):
         os.environ[f"SAP_{key}_{system}"] = system.lower() if key == "ASHOST" else "x"
 os.environ.update({
+    "SAP_USER_DEV100": "x",
+    "SAP_PASSWORD_DEV100": "x",
     "SAP_PAGE_ROWS": "1000",
     "SAP_LIMIT_SCAN_SANDBOX": "8000",
     "SAP_LIMIT_FILE_SANDBOX": "7000",
@@ -256,6 +259,52 @@ class PolicyTests(Base):
     def test_dev_limits(self):
         self.assertIn("больше лимита", srv.read_table_data("E071", "dev", 5000, "GJAHR = '2026'", "BELNR"))
         self.assertFalse(FakeSAP.calls)
+
+    def test_dev100_customizing_tables(self):
+        for table in ("T030", "C001", "FAGL_011ZC", "E071K"):
+            out = srv.read_table_data(table, "dev100", 5, "GJAHR = '2026'", "BELNR,GJAHR")
+            self.assertIn("5100000000", out)
+        self.assertEqual(last_log()["system"], "dev100")
+        self.assertIn("Просмотрено строк", srv.aggregate_table_data("SKB1", "dev100", "GJAHR = '2026'", "BLART"))
+
+    def test_dev100_closed_list(self):
+        for table in ("RBKP", "E070", "USR02"):
+            self.assertIn("только таблицы настроек", srv.read_table_data(table, "dev100", 5, "GJAHR = '2026'"))
+            self.assertIn("только таблицы настроек", srv.aggregate_table_data(table, "dev100", "GJAHR = '2026'"))
+        self.assertEqual(last_log()["error"], "table not allowed in dev100")
+        # свой список в .env не снимает блокировку персональных таблиц
+        with mock.patch.object(srv, "DEV100_TABLES", frozenset({"USR02"})):
+            self.assertIn("заблокирована", srv.read_table_data("USR02", "dev100", 5, "X = '1'"))
+        self.assertFalse(FakeSAP.calls)
+
+    def test_dev100_own_tables_from_env(self):
+        self.assertIn("только таблицы настроек", srv.read_table_data("ZOWN", "dev100", 5, "GJAHR = '2026'"))
+        self.assertFalse(FakeSAP.calls)
+        with mock.patch.object(srv, "DEV100_TABLES", srv.DEV100_TABLES | {"ZOWN"}):
+            self.assertIn("5100000000", srv.read_table_data("ZOWN", "dev100", 5, "GJAHR = '2026'", "BELNR,GJAHR"))
+
+    def test_dev100_requires_where_and_limits(self):
+        with mock.patch.object(srv, "DEV_REQUIRE_WHERE", False):
+            self.assertIn("обязателен where_clause", srv.read_table_data("T030", "dev100", 5))
+            self.assertIn("обязателен where_clause", srv.read_table_data("T030", "dev100", output="file"))
+            self.assertIn("обязателен where_clause", srv.aggregate_table_data("T030", "dev100"))
+        self.assertIn("больше лимита", srv.read_table_data("T030", "dev100", 5000, "GJAHR = '2026'", "BELNR"))
+        self.assertFalse(FakeSAP.calls)
+
+    def test_dev100_not_configured(self):
+        without = {k: v for k, v in srv.SYSTEMS.items() if k != "dev100"}
+        with mock.patch.object(srv, "SYSTEMS", without):
+            self.assertIn("DEV100 не настроен", srv.read_table_data("T030", "dev100", 5, "GJAHR = '2026'"))
+            self.assertIn("DEV100 не настроен", srv.aggregate_table_data("T030", "dev100", "GJAHR = '2026'"))
+        self.assertFalse(FakeSAP.calls)
+
+    def test_dev100_config_defaults(self):
+        base = {"SAP_ASHOST_DEV": "devhost", "SAP_SYSNR_DEV": "01"}
+        with mock.patch.dict(os.environ, {**base, "SAP_USER_DEV100": "u", "SAP_PASSWORD_DEV100": "p"}, clear=True):
+            self.assertEqual(srv._dev100_config(), {"ashost": "devhost", "sysnr": "01", "client": "100",
+                                                    "user": "u", "passwd": "p"})
+        with mock.patch.dict(os.environ, {**base, "SAP_USER_DEV100": "u"}, clear=True):
+            self.assertIsNone(srv._dev100_config())
 
 
 class SearchTests(Base):
